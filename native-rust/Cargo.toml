@@ -1,0 +1,22 @@
+[package]
+name = "rust_gpu_accel"
+version = "0.2.0"
+edition = "2021"
+
+[lib]
+name = "rust_gpu_accel"
+crate-type = ["cdylib"]
+
+[dependencies]
+wgpu = "23.0"
+pollster = "0.4"
+bytemuck = { version = "1.19", features = ["derive"] }
+jni = "0.21"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

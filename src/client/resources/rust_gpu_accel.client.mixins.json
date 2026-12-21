@@ -1,0 +1,14 @@
+{
+	"required": true,
+	"package": "com.gotjisan.rustgpuaccel.client.mixin",
+	"compatibilityLevel": "JAVA_21",
+	"client": [
+		"DebugScreenOverlayMixin"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	},
+	"overwrites": {
+		"requireAnnotations": true
+	}
+}

@@ -1,0 +1,46 @@
+{
+	"required": true,
+	"package": "com.gotjisan.rustgpuaccel.mixin",
+	"compatibilityLevel": "JAVA_21",
+	"plugin": "com.gotjisan.rustgpuaccel.mixin.RustGpuMixinPlugin",
+	"mixins": [
+		"BlendedNoiseMixin",
+		"DensityFunctionsAp2Mixin",
+		"DensityFunctionsClampMixin",
+		"DensityFunctionsConstantMixin",
+		"DensityFunctionsMappedMixin",
+		"DensityFunctionsMulOrAddMixin",
+		"DensityFunctionsNoiseMixin",
+		"DensityFunctionsRangeChoiceMixin",
+		"DensityFunctionsShiftedNoiseMixin",
+		"DensityFunctionsSplineMixin",
+		"DensityFunctionsYClampedGradientMixin",
+		"ImprovedNoiseAccessor",
+		"NoiseChunkMixin",
+		"NoiseInterpolatorMixin",
+		"NormalNoiseAccessor",
+		"NormalNoiseMixin",
+		"PerlinNoiseAccessor",
+		"DensityFunctionsPureTransformerMixin",
+		"RandomStateMixin",
+		"DensityFunctionsShiftAMixin",
+		"DensityFunctionsShiftBMixin",
+		"DensityFunctionsShiftMixin",
+		"DensityFunctionsMarkerMixin",
+		"DensityFunctionsWeirdScaledSamplerMixin",
+		"WorldgenProfilerMixin",
+		"WorldgenFeaturesProfilerMixin",
+		"NoiseChunkProfilerMixin",
+		"AquiferProfilerMixin",
+		"NoiseChunkAccessor",
+		"TwoPassFillMixin",
+		"NoiseBasedAquiferAccessor",
+		"FluidStatusAccessor"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	},
+	"overwrites": {
+		"requireAnnotations": true
+	}
+}

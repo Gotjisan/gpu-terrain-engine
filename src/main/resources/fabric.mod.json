@@ -1,0 +1,42 @@
+{
+	"schemaVersion": 1,
+	"id": "rust_gpu_accel",
+	"version": "${version}",
+	"name": "GPU Terrain Engine",
+	"description": "GPU-accelerated world generation for Java 21. Moves terrain noise and aquifer work to the GPU (Rust + wgpu: Vulkan / DX12), works with C2ME, and keeps terrain block-identical to C2ME / vanilla, with built-in self-checks. Contains code derived from C2ME (MIT, ishland) - see THIRD_PARTY_NOTICES.",
+	"authors": [
+		"Gotjisan"
+	],
+	"contributors": [],
+	"contact": {
+		"homepage": "https://modrinth.com/mod/gpu-terrain-engine",
+		"sources": "https://github.com/Gotjisan/gpu-terrain-engine",
+		"issues": "https://github.com/Gotjisan/gpu-terrain-engine/issues"
+	},
+	"license": "MIT",
+	"icon": "assets/rust_gpu_accel/icon.png",
+	"environment": "*",
+	"entrypoints": {
+		"main": [
+			"com.gotjisan.rustgpuaccel.RustGPUAccel"
+		],
+		"client": [
+			"com.gotjisan.rustgpuaccel.client.RustGPUAccelClient"
+		]
+	},
+	"mixins": [
+		"rust_gpu_accel.mixins.json",
+		{
+			"config": "rust_gpu_accel.client.mixins.json",
+			"environment": "client"
+		}
+	],
+	"depends": {
+		"fabricloader": ">=0.16.9",
+		"minecraft": "~1.21.1",
+		"java": ">=21"
+	},
+	"suggests": {
+		"c2me": "*"
+	}
+}
