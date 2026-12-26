@@ -9,14 +9,13 @@ import net.minecraft.world.level.levelgen.NoiseSettings;
 import net.minecraft.world.level.levelgen.RandomState;
 
 import java.lang.ref.Cleaner;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Starts a chunk's GPU work (BlockFill densities and the aquifer nearest-cell search) when its
+ * Starts a chunk's GPU work (BlockFill densities) when its
  * NoiseChunk is created - in the biomes step - instead of at the start of the noise step. By the
  * time doFill runs, the results are usually there, so the worldgen thread no longer waits for the
  * GPU. doFill takes the prefetch from the NoiseChunk; if anything does not match (other height
@@ -46,28 +45,21 @@ public final class Prefetch {
     private static final AtomicLong READY_AT_USE = new AtomicLong();
 
     private static final ConcurrentLinkedQueue<double[]> DENSITY_POOL = new ConcurrentLinkedQueue<>();
-    private static final ConcurrentLinkedQueue<int[]> PACKED_POOL = new ConcurrentLinkedQueue<>();
 
     public final int minX, minZ, minCellY;
     public final ChunkLayout layout;
     public final double[] density;
-    public final int[] packed;
     public final BlockFill.Job job;
-    public final FastAquifer fast;
-    public final CompletableFuture<Boolean> search;
     private final Ticket ticket;
 
-    private Prefetch(int minX, int minZ, int minCellY, ChunkLayout layout, double[] density, int[] packed,
-                     BlockFill.Job job, FastAquifer fast, CompletableFuture<Boolean> search, Ticket ticket) {
+    private Prefetch(int minX, int minZ, int minCellY, ChunkLayout layout, double[] density,
+                     BlockFill.Job job, Ticket ticket) {
         this.minX = minX;
         this.minZ = minZ;
         this.minCellY = minCellY;
         this.layout = layout;
         this.density = density;
-        this.packed = packed;
         this.job = job;
-        this.fast = fast;
-        this.search = search;
         this.ticket = ticket;
     }
 
@@ -99,7 +91,7 @@ public final class Prefetch {
 
     /** Called when NoiseBasedChunkGenerator.createNoiseChunk returns. */
     public static void start(NoiseChunk noiseChunk, ChunkAccess chunk, RandomState randomState, NoiseGeneratorSettings settings) {
-        if (!ENABLED || noiseChunk == null || SUPPRESS.get()[0] > 0 || !TwoPassFill.active()) return;
+        if (!ENABLED || noiseChunk == null || SUPPRESS.get()[0] > 0 || !TwoPassFill.active() || !BlockFill.active()) return;
         if (!(((Object) noiseChunk) instanceof Holder holder)) return;
         // Same height range as fillFromNoise -> doFill(minCellY, cellCountY).
         NoiseSettings ns = settings.noiseSettings().clampToHeightAccessor(chunk.getHeightAccessorForGeneration());
@@ -122,21 +114,12 @@ public final class Prefetch {
             ChunkPos pos = chunk.getPos();
             int minX = pos.getMinBlockX();
             int minZ = pos.getMinBlockZ();
-            int minY = minCellY * cellH;
             double[] density = takeDensity(total);
-            int[] packed = takePacked(2 * total);
-
-            BlockFill.Job job = null;
-            if (BlockFill.active()) {
-                BlockFill.Plan plan = BlockFill.plan(randomState, settings);
-                if (plan != null) job = BlockFill.start(plan, noiseChunk, minX, minCellY, minZ, layout, density);
-            }
-            FastAquifer fast = FastAquifer.create(noiseChunk.aquifer(),
-                    minX, minY, minZ, minX + 15, minY + cellCountY * cellH - 1, minZ + 15);
-            CompletableFuture<Boolean> search = fast == null ? null
-                    : fast.searchGpuAsync(layout, minX, minY, minZ, packed);
-            if (job == null && search == null) return;
-            holder.rustgpu$setPrefetch(new Prefetch(minX, minZ, minCellY, layout, density, packed, job, fast, search, ticket));
+            BlockFill.Plan plan = BlockFill.plan(randomState, settings);
+            BlockFill.Job job = plan == null ? null
+                    : BlockFill.start(plan, noiseChunk, minX, minCellY, minZ, layout, density);
+            if (job == null) return;
+            holder.rustgpu$setPrefetch(new Prefetch(minX, minZ, minCellY, layout, density, job, ticket));
             CLEANER.register(noiseChunk, ticket);
             registered = true;
             STARTED.incrementAndGet();
@@ -166,7 +149,7 @@ public final class Prefetch {
             return null;
         }
         USED.incrementAndGet();
-        if ((p.job == null || p.job.isDone()) && (p.search == null || p.search.isDone())) READY_AT_USE.incrementAndGet();
+        if (p.job.isDone()) READY_AT_USE.incrementAndGet();
         return p;
     }
 
@@ -174,11 +157,7 @@ public final class Prefetch {
     public static void finish(Prefetch p) {
         p.ticket.used = true;
         p.ticket.run();
-        boolean quiet = (p.job == null || p.job.isDone()) && (p.search == null || p.search.isDone());
-        if (quiet) {
-            if (DENSITY_POOL.size() < MAX) DENSITY_POOL.offer(p.density);
-            if (PACKED_POOL.size() < MAX) PACKED_POOL.offer(p.packed);
-        }
+        if (p.job.isDone() && DENSITY_POOL.size() < MAX) DENSITY_POOL.offer(p.density);
     }
 
     private static double[] takeDensity(int n) {
@@ -187,14 +166,6 @@ public final class Prefetch {
             if (a.length == n) return a;
         }
         return new double[n];
-    }
-
-    private static int[] takePacked(int n) {
-        int[] a;
-        while ((a = PACKED_POOL.poll()) != null) {
-            if (a.length == n) return a;
-        }
-        return new int[n];
     }
 
     public static String describe() {

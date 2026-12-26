@@ -100,8 +100,6 @@ struct GpuContext {
     router_pipeline: Option<wgpu::ComputePipeline>,
     /// Level-parallel noise pre-pass for router programs (same module).
     router_levels_pipeline: Option<wgpu::ComputePipeline>,
-    /// Aquifer nearest-cell search (aquifer.wgsl, integer only); None if it failed to build.
-    aquifer_pipeline: Option<wgpu::ComputePipeline>,
     perm_buffer: wgpu::Buffer,
     perm_lock: Mutex<()>,
     spline_node_atlas: wgpu::Buffer,
@@ -440,29 +438,6 @@ fn create_context() -> Option<GpuContext> {
                 (None, None)
             };
 
-        // Built inside an error scope: a problem here must not take the rest of the GPU path down.
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let aquifer_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Aquifer Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("aquifer.wgsl").into()),
-        });
-        let aquifer_candidate = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Aquifer Nearest-Cell Pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &aquifer_module,
-            entry_point: Some("aquifer_nearest"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let aquifer_pipeline = match device.pop_error_scope().await {
-            None => Some(aquifer_candidate),
-            Some(err) => {
-                eprintln!("[RustGPU] aquifer pipeline disabled: {err}");
-                *lock(&CODEGEN_ERROR) = format!("aquifer: {err}");
-                None
-            }
-        };
-
         let slots = std::array::from_fn(|i| {
             let input_buffer = make_buffer(
                 &device,
@@ -606,7 +581,6 @@ fn create_context() -> Option<GpuContext> {
             graph_pipeline,
             router_pipeline,
             router_levels_pipeline,
-            aquifer_pipeline,
             perm_buffer,
             perm_lock: Mutex::new(()),
             spline_node_atlas,
@@ -1706,106 +1680,6 @@ pub extern "system" fn Java_com_gotjisan_rustgpuaccel_nativebridge_NativeGpuBrid
                 |slot| {
                     gpu.queue.write_buffer(&slot.spline_coord_buffer, 0, grid);
                     gpu.queue.write_buffer(&slot.fused_octave_buffer, 0, data);
-                },
-            ))
-        })();
-        jbool(ok == Some(true))
-    })
-}
-
-/// Aquifer nearest-cell search (aquifer.wgsl). points: vec4<i32> per block; cells: header (2 x
-/// vec4<i32>) + one vec4<i32> location per cell; out: 2 x u32 (compacted p1..p4) per block.
-#[no_mangle]
-pub extern "system" fn Java_com_gotjisan_rustgpuaccel_nativebridge_NativeGpuBridge_computeAquiferNearest<'local>(
-    env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    point_buf: JByteBuffer<'local>,
-    point_count: jint,
-    cell_buf: JByteBuffer<'local>,
-    cell_vec_count: jint,
-    output_buf: JByteBuffer<'local>,
-) -> jboolean {
-    guarded(JNI_FALSE, || {
-        let ok = (|| -> Option<bool> {
-            let gpu = healthy_gpu()?;
-            let pipeline = gpu.aquifer_pipeline.as_ref()?;
-            let p_count = to_usize(point_count)?;
-            let c_count = to_usize(cell_vec_count)?;
-            if p_count == 0 || p_count > MAX_BATCH_ELEMENTS || c_count < 2
-                || c_count * 16 > MAX_ROUTER_DATA * 8
-            {
-                return None;
-            }
-            let pts = direct_bytes(&env, &point_buf, p_count * 16)?;
-            let cells = direct_bytes(&env, &cell_buf, c_count * 16)?;
-            let out = direct_bytes_mut(&env, &output_buf, p_count * 8)?;
-            let uniforms = FusedUniforms::new(p_count);
-            Some(run_batch(
-                gpu,
-                pipeline,
-                &uniforms,
-                p_count,
-                8,
-                None,
-                out,
-                |slot| {
-                    gpu.queue.write_buffer(&slot.fused_point_buffer, 0, pts);
-                    gpu.queue.write_buffer(&slot.fused_octave_buffer, 0, cells);
-                },
-            ))
-        })();
-        jbool(ok == Some(true))
-    })
-}
-
-/// Aquifer nearest-cell search over a chunk layout (no points buffer): blocks offset..offset+count
-/// of ChunkLayout(cellW, cellH, cellCountY) at origin (ox, oy, oz). Same cells and output as
-/// computeAquiferNearest.
-#[no_mangle]
-pub extern "system" fn Java_com_gotjisan_rustgpuaccel_nativebridge_NativeGpuBridge_computeAquiferLayout<'local>(
-    env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    cell_buf: JByteBuffer<'local>,
-    cell_vec_count: jint,
-    ox: jint,
-    oy: jint,
-    oz: jint,
-    geometry: jint,
-    offset: jint,
-    point_count: jint,
-    output_buf: JByteBuffer<'local>,
-) -> jboolean {
-    guarded(JNI_FALSE, || {
-        let ok = (|| -> Option<bool> {
-            let gpu = healthy_gpu()?;
-            let pipeline = gpu.aquifer_pipeline.as_ref()?;
-            let p_count = to_usize(point_count)?;
-            let c_count = to_usize(cell_vec_count)?;
-            let off = to_usize(offset)?;
-            if p_count == 0 || p_count > MAX_BATCH_ELEMENTS || c_count < 2
-                || c_count * 16 > MAX_ROUTER_DATA * 8
-            {
-                return None;
-            }
-            let cells = direct_bytes(&env, &cell_buf, c_count * 16)?;
-            let out = direct_bytes_mut(&env, &output_buf, p_count * 8)?;
-            let mut uniforms = FusedUniforms::new(p_count);
-            uniforms.octave_count = 1; // layout mode
-            uniforms.extra_count = off as u32;
-            uniforms.node_offset = geometry as u32;
-            uniforms.table_offset = ox as u32;
-            uniforms.spline_node_base = oy as u32;
-            uniforms.spline_table_base = oz as u32;
-            Some(run_batch(
-                gpu,
-                pipeline,
-                &uniforms,
-                p_count,
-                8,
-                None,
-                out,
-                |slot| {
-                    gpu.queue.write_buffer(&slot.fused_octave_buffer, 0, cells);
                 },
             ))
         })();

@@ -4,11 +4,11 @@ GPU Terrain Engine - third-party notices
 1. C2ME (Concurrent Chunk Management Engine)
    https://github.com/RelativityMC/C2ME-fabric
 
-   Parts of nativebridge/FastAquifer.java (the "C2ME mode" aquifer decision:
-   nearest-cell ordering, fourth cell, fluid-update flag) and of
-   native-rust/src/aquifer.wgsl are derived from C2ME's
-   com.ishland.c2me.opts.worldgen.vanilla.mixin.aquifer.MixinAquiferSamplerImpl,
-   so that terrain stays identical to C2ME's when both mods are installed.
+   With C2ME installed, nativebridge/AquiferField.java follows the aquifer rules of
+   C2ME for Minecraft 1.21.1 (nearest-cell ordering, fourth cell, fluid-update flag;
+   com.ishland.c2me.opts.worldgen.vanilla.mixin.aquifer.MixinAquiferSamplerImpl),
+   so that terrain stays identical to C2ME's when both mods are installed. The
+   current code was written for this mod; earlier versions were derived from C2ME's.
    C2ME is licensed under the MIT License:
 
    The MIT License (MIT)

@@ -89,6 +89,7 @@ public final class BlockFill {
     private static final AtomicLong GPU_NANOS = new AtomicLong();
     private static final AtomicLong BATCHES = new AtomicLong();
     private static final AtomicLong BEARD_CHUNKS = new AtomicLong();
+    private static final AtomicLong BEARD_UNBOUNDED = new AtomicLong();
     private static final AtomicLong CHECKED = new AtomicLong();
     private static final AtomicLong CHECK_BLOCKS = new AtomicLong();
     private static final AtomicLong CHECK_DENSITY_DIFF = new AtomicLong();
@@ -188,6 +189,8 @@ public final class BlockFill {
         NoiseChunk.BlockStateFiller veinFiller;
         /** Outside [veinMinY, veinMaxY] vanilla's vein rule always returns null (no vein type reaches there). */
         int veinMinY = Integer.MIN_VALUE, veinMaxY = Integer.MAX_VALUE;
+        /** Vein grid that is vein_toggle itself (vanilla: a plain interpolated marker); -1: an expression. */
+        int toggleGrid = -1;
         String failure;
 
         Plan(NoiseSettings ns) {
@@ -295,6 +298,7 @@ public final class BlockFill {
             }
             p.veins = true;
             p.veinFiller = filler;
+            if (unholder(toggle) instanceof GridFn g) p.toggleGrid = g.which;
             int[] range = veinRange();
             if (range != null) {
                 p.veinMinY = range[0];
@@ -422,6 +426,8 @@ public final class BlockFill {
         private final DensityFunction beard; // null: no structure pieces near, adds 0.0
         private final CompletableFuture<Boolean> gpu;
         private final VeinCtx ctx = new VeinCtx();
+        /** Per cell: 1 = no vein can be in it, 2 = ask the vein rule, 0 = not looked at yet. */
+        private byte[] veinCells;
 
         private Job(Plan plan, int minX, int minY, int minZ, double[] grids, DensityFunction beard,
                     CompletableFuture<Boolean> gpu) {
@@ -449,6 +455,38 @@ public final class BlockFill {
             return ok;
         }
 
+        /**
+         * final_density + beardifier for the whole chunk (vanilla: add(finalDensity, beardifier)).
+         * Only blocks near a structure piece are asked: everywhere else the beardifier is exactly 0.
+         */
+        public void addBeard(double[] density, ChunkLayout layout) {
+            if (this.beard == null) return;
+            int[] box = beardBox(this.beard);
+            int x0 = 0, x1 = 15, y0 = 0, y1 = Integer.MAX_VALUE, z0 = 0, z1 = 15;
+            if (box != null) {
+                x0 = box[0] - this.minX;
+                x1 = box[3] - this.minX;
+                y0 = box[1] - this.minY;
+                y1 = box[4] - this.minY;
+                z0 = box[2] - this.minZ;
+                z1 = box[5] - this.minZ;
+            } else {
+                BEARD_UNBOUNDED.incrementAndGet();
+            }
+            int[] rx = layout.rx, ry = layout.ry, rz = layout.rz;
+            for (int i = 0; i < layout.total; i++) {
+                int y = ry[i], x = rx[i], z = rz[i];
+                if (y < y0 || y > y1 || x < x0 || x > x1 || z < z0 || z > z1) continue;
+                density[i] = density[i] + this.beard(this.minX + x, this.minY + y, this.minZ + z);
+            }
+        }
+
+        /** False: {@link #vein} is null at this block without asking the vein rule. */
+        public boolean veinPossible(int x, int y, int z) {
+            return this.plan.veins && y >= this.plan.veinMinY && y <= this.plan.veinMaxY
+                    && !(this.plan.toggleGrid >= 0 && this.veinless(x - this.minX, y - this.minY, z - this.minZ));
+        }
+
         /** The beardifier at a block (0.0 without structure pieces near, like vanilla's empty one). */
         public double beard(int x, int y, int z) {
             if (this.beard == null) return 0.0;
@@ -460,11 +498,36 @@ public final class BlockFill {
 
         /** Vanilla's ore vein rule (OreVeinifier) at a block; null = no vein block. */
         public BlockState vein(int x, int y, int z) {
-            if (!this.plan.veins || y < this.plan.veinMinY || y > this.plan.veinMaxY) return null;
+            if (!this.veinPossible(x, y, z)) return null;
             this.ctx.x = x;
             this.ctx.y = y;
             this.ctx.z = z;
             return this.plan.veinFiller.calculate(this.ctx);
+        }
+
+        /**
+         * The vein rule needs |vein_toggle| >= 0.4 before anything else (its height term only lowers
+         * the value). An interpolated value never exceeds the corners it comes from, so a cell whose
+         * eight corners are all below that has no vein: nearly every cell.
+         */
+        private boolean veinless(int rx, int ry, int rz) {
+            Plan p = this.plan;
+            int off = (rx / p.cellW * p.nxz + rz / p.cellW) * p.ny + ry / p.cellH;
+            if (this.veinCells == null) this.veinCells = new byte[p.gridSize];
+            byte known = this.veinCells[off];
+            if (known == 0) {
+                int b = (p.finalGrids + p.toggleGrid) * p.gridSize + off;
+                int dx = p.nxz * p.ny, dz = p.ny;
+                known = small(b) && small(b + 1) && small(b + dz) && small(b + dz + 1) && small(b + dx) && small(b + dx + 1)
+                        && small(b + dx + dz) && small(b + dx + dz + 1) ? (byte) 1 : (byte) 2;
+                this.veinCells[off] = known;
+            }
+            return known == 1;
+        }
+
+        /** Clearly below 0.4 (the margin is far larger than any rounding in the interpolation). */
+        private boolean small(int i) {
+            return Math.abs(this.grids[i]) < 0.399999;
         }
 
         /** Interpolated value of vein grid {@code which}, updateForY/X/Z order (NoiseInterpolator.value). */
@@ -728,9 +791,9 @@ public final class BlockFill {
     public static String describe() {
         long j = Math.max(1, JOBS.get());
         long c = CHECK_BLOCKS.get();
-        return String.format("GPU block densities: %d chunks (skipped: blended %d, geometry %d, corners %d; GPU failed %d), corners %.2f ms + GPU wait %.2f ms per chunk, %d batches, %d chunks with structures | checked %d chunks: densities differing %d of %d (max %s), veins differing %d%s",
+        return String.format("GPU block densities: %d chunks (skipped: blended %d, geometry %d, corners %d; GPU failed %d), corners %.2f ms + GPU wait %.2f ms per chunk, %d batches, %d chunks with structures (%d without a known extent) | checked %d chunks: densities differing %d of %d (max %s), veins differing %d%s",
                 JOBS.get(), SKIP_BLENDED.get(), SKIP_GEOMETRY.get(), SKIP_CORNERS.get(), GPU_FAILED.get(),
-                CORNER_NANOS.get() / 1e6 / j, GPU_NANOS.get() / 1e6 / j, BATCHES.get(), BEARD_CHUNKS.get(),
+                CORNER_NANOS.get() / 1e6 / j, GPU_NANOS.get() / 1e6 / j, BATCHES.get(), BEARD_CHUNKS.get(), BEARD_UNBOUNDED.get(),
                 CHECKED.get(), CHECK_DENSITY_DIFF.get(), c, checkMaxDiff, CHECK_VEIN_DIFF.get(),
                 disabled ? " [DISABLED]" : "");
     }
@@ -866,6 +929,79 @@ public final class BlockFill {
             if (sawIterator && !any) return null;
         }
         return (DensityFunction) b;
+    }
+
+    /** How far a piece or junction reaches: the beard kernel is 24 wide, burying ends at 6 (12 when halved). */
+    private static final int BEARD_REACH = 12;
+    private static volatile Field[] beardFields;
+
+    /**
+     * {minX, minY, minZ, maxX, maxY, maxZ} outside which the beardifier is exactly 0, from its
+     * pieces and junctions. Null (= anywhere) when it holds anything that is not vanilla's, such as
+     * the longer-reaching pieces some structure mods add.
+     */
+    private static int[] beardBox(DensityFunction beardifier) {
+        if (beardifier.getClass() != Beardifier.class) return null;
+        try {
+            Field[] fields = beardFields;
+            if (fields == null) {
+                List<Field> l = new ArrayList<>();
+                for (Field f : Beardifier.class.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
+                    f.setAccessible(true);
+                    l.add(f);
+                }
+                beardFields = fields = l.toArray(new Field[0]);
+            }
+            int[] box = {Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE,
+                    Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE};
+            int iterators = 0;
+            for (Field f : fields) {
+                Object v = f.get(beardifier);
+                if (v == null) continue;
+                if (v instanceof it.unimi.dsi.fastutil.objects.ObjectListIterator<?> li) {
+                    iterators++;
+                    boolean known = true;
+                    while (li.hasPrevious()) li.previous();
+                    while (li.hasNext()) known &= grow(box, li.next());
+                    while (li.hasPrevious()) li.previous(); // compute() expects it at the start
+                    if (!known) return null;
+                } else if (v instanceof Object[] array) {
+                    for (Object o : array) {
+                        if (o != null && !grow(box, o)) return null;
+                    }
+                } else {
+                    return null;
+                }
+            }
+            return iterators >= 2 ? box : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static boolean grow(int[] box, Object o) {
+        if (o instanceof Beardifier.Rigid r) {
+            net.minecraft.world.level.levelgen.structure.BoundingBox b = r.box();
+            int ground = b.minY() + r.groundLevelDelta();
+            grow(box, b.minX(), Math.min(b.minY(), ground), b.minZ(), b.maxX(), Math.max(b.maxY(), ground), b.maxZ());
+            return true;
+        }
+        if (o instanceof net.minecraft.world.level.levelgen.structure.pools.JigsawJunction j) {
+            int x = j.getSourceX(), y = j.getSourceGroundY(), z = j.getSourceZ();
+            grow(box, x, y, z, x, y, z);
+            return true;
+        }
+        return false;
+    }
+
+    private static void grow(int[] box, int x0, int y0, int z0, int x1, int y1, int z1) {
+        box[0] = Math.min(box[0], x0 - BEARD_REACH);
+        box[1] = Math.min(box[1], y0 - BEARD_REACH);
+        box[2] = Math.min(box[2], z0 - BEARD_REACH);
+        box[3] = Math.max(box[3], x1 + BEARD_REACH);
+        box[4] = Math.max(box[4], y1 + BEARD_REACH);
+        box[5] = Math.max(box[5], z1 + BEARD_REACH);
     }
 
     private static volatile List<Field> beardIterators;

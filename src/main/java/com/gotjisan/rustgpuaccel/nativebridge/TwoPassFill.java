@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *          state rule, which runs whenever the aquifer rule returns null);
  *   pass 2 decides the aquifer for every block from the stored densities and writes the blocks,
  *          heightmaps and fluid post-processing in vanilla order.
- * Pass 2's aquifer decisions are what moves to the GPU in the next step. This class holds the
+ * With GPU densities (BlockFill) pass 1 is skipped altogether. This class holds the
  * shared state and statistics; the loops live in the mixin (they need its shadowed members).
  *
  * On by default (verified block-identical to C2ME / vanilla on full Chunky runs); one chunk in
@@ -27,7 +27,7 @@ public final class TwoPassFill {
             && !"false".equalsIgnoreCase(System.getProperty("rustgpuaccel.twoPass"));
 
     static {
-        LOGGER.info("[RustGPU] Two-pass noise fill (aquifer on the GPU): {}", !ENABLED ? "off"
+        LOGGER.info("[RustGPU] Two-pass noise fill (GPU densities): {}", !ENABLED ? "off"
                 : !NativeGpuBridge.isReady() ? "off (no GPU available, normal generation)"
                 : "on (verifying 1 chunk in " + Math.max(1, Integer.getInteger("rustgpuaccel.twoPassVerifyEvery", 64)) + ")");
     }
@@ -48,7 +48,8 @@ public final class TwoPassFill {
         public Object[] veins = new Object[0];
         public Object[] states = new Object[0];
         public boolean[] flags = new boolean[0];
-        public int[] packed = new int[0];
+        /** Solid blocks that may be in an ore vein (positions in loop order). */
+        public int[] solids = new int[0];
 
         public void ensure(int n) {
             if (this.density.length < n) {
@@ -56,7 +57,7 @@ public final class TwoPassFill {
                 this.veins = new Object[n];
                 this.states = new Object[n];
                 this.flags = new boolean[n];
-                this.packed = new int[2 * n];
+                this.solids = new int[n];
             }
         }
     }
@@ -65,39 +66,33 @@ public final class TwoPassFill {
 
     private TwoPassFill() {}
 
-    /**
-     * Only with the GPU: without it pass 2 falls back to a Java nearest-cell search that is slower
-     * than C2ME's own aquifer, so the normal (one-pass) fill is kept.
-     */
-    /** Longest wait for a chunk's GPU aquifer search before deciding on the CPU instead. */
-    private static final long SEARCH_TIMEOUT_MS = Math.max(100, Long.getLong("rustgpuaccel.aquiferTimeoutMs", 10_000L));
+    /** Longest wait for a chunk's GPU densities before computing them on the CPU instead. */
+    private static final long GPU_TIMEOUT_MS = Math.max(100, Long.getLong("rustgpuaccel.aquiferTimeoutMs", 10_000L));
     private static volatile boolean timeoutWarned = false;
 
     /**
-     * Waits for a chunk's GPU search; true when its results are complete. On a timeout (GPU hung
-     * or lost) the late search may still write into this thread's scratch arrays, so the thread
-     * gets fresh ones for its next chunks; this chunk is then decided on the CPU.
+     * Waits for a chunk's GPU work; true when its results are complete. If it does not finish in
+     * time it may still write into this thread's scratch arrays later, so the thread gets new ones.
      */
-    public static boolean await(java.util.concurrent.CompletableFuture<Boolean> search) {
-        if (search == null) return false;
+    public static boolean await(java.util.concurrent.CompletableFuture<Boolean> gpu) {
+        if (gpu == null) return false;
         try {
-            return search.get(SEARCH_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
-        } catch (java.util.concurrent.TimeoutException e) {
-            SCRATCH.set(new Scratch());
-            if (!timeoutWarned) {
-                timeoutWarned = true;
-                LOGGER.warn("[RustGPU] Aquifer GPU search took over {} ms (GPU busy or hung); chunk decided on the CPU", SEARCH_TIMEOUT_MS);
-            }
-            return false;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            SCRATCH.set(new Scratch());
-            return false;
+            return gpu.get(GPU_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException e) {
             return false;
+        } catch (java.util.concurrent.TimeoutException e) {
+            if (!timeoutWarned) {
+                timeoutWarned = true;
+                LOGGER.warn("[RustGPU] The GPU took over {} ms for a chunk (busy or hung); it is made on the CPU", GPU_TIMEOUT_MS);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
+        SCRATCH.set(new Scratch());
+        return false;
     }
 
+    /** Only with the GPU: without it C2ME's (or vanilla's) own one-pass fill is kept. */
     public static boolean active() {
         return ENABLED && !disabled && NativeGpuBridge.isReady();
     }

@@ -7,7 +7,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
 import org.spongepowered.asm.mixin.gen.Invoker;
 
-/** Read access for FastAquifer (exact port of computeSubstance, barrier noise batched on the GPU). */
+/** Read access for FastAquifer (cell positions, cell fluids, barrier noise). */
 @Mixin(Aquifer.NoiseBasedAquifer.class)
 public interface NoiseBasedAquiferAccessor {
     @Accessor("positionalRandomFactory")

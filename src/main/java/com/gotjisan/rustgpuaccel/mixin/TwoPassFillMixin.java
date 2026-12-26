@@ -31,12 +31,11 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-import java.util.concurrent.CompletableFuture;
 
 /**
  * Two-pass replacement for NoiseBasedChunkGenerator.doFill (see TwoPassFill). The loops copy
  * vanilla's doFill one to one; only the order in which the aquifer is asked changes (all densities
- * first, then all aquifer decisions), which is what lets the decisions move to the GPU as one batch.
+ * first, then all aquifer decisions), which is what lets the densities come from the GPU.
  *
  * The densities come from the GPU too when BlockFill can do the chunk (the whole final density of
  * every block from the cell-corner grids); otherwise pass 1 walks the NoiseChunk like vanilla.
@@ -101,37 +100,27 @@ public abstract class TwoPassFillMixin {
         int[] rx = layout.rx, ry = layout.ry, rz = layout.rz;
 
         BlockFill.Job job;
-        FastAquifer fast;
-        CompletableFuture<Boolean> search;
         double[] density;
-        int[] packed;
         if (pf != null) {
             job = pf.job;
-            fast = pf.fast;
-            search = pf.search;
             density = pf.density;
-            packed = pf.packed;
         } else {
             density = s.density;
-            packed = s.packed;
             // Final densities of every block on the GPU (no CPU walk), when this chunk allows it.
             job = null;
             if (BlockFill.active()) {
                 BlockFill.Plan plan = BlockFill.plan(randomState, this.settings.value());
                 if (plan != null) job = BlockFill.start(plan, noiseChunk, minX, minCellY, minZ, layout, density);
             }
-            // The nearest-aquifer-cell search does not depend on the density: it runs on the GPU
-            // (other threads) while the densities are made.
-            fast = FastAquifer.create(realAquifer,
-                    minX, minY, minZ, minX + 15, minY + cellCountY * cellH - 1, minZ + 15);
-            search = fast == null ? null : fast.searchGpuAsync(layout, minX, minY, minZ, packed);
         }
+        FastAquifer fast = FastAquifer.create(realAquifer,
+                minX, minY, minZ, minX + 15, minY + cellCountY * cellH - 1, minZ + 15);
 
         Object[] veins = s.veins;
         if (job == null) {
             // ---- pass 1: vanilla walk, aquifer swapped for the recorder -------------------------
-            if (!this.rustgpu$pass1(noiseChunk, acc, chunk, minCellY, cellCountY, cellW, cellH, density, veins, search)) {
-                this.rustgpu$fallbackFill(search, chunk, structureManager, blender, randomState,
+            if (!this.rustgpu$pass1(noiseChunk, acc, chunk, minCellY, cellCountY, cellW, cellH, density, veins)) {
+                this.rustgpu$fallbackFill(chunk, structureManager, blender, randomState,
                         minCellY, cellCountY, cellW, cellH, s, total, cir);
                 return;
             }
@@ -144,47 +133,51 @@ public abstract class TwoPassFillMixin {
             job = null;
             density = new double[total];
             veins = new Object[total];
-            if (!this.rustgpu$pass1(noiseChunk, acc, chunk, minCellY, cellCountY, cellW, cellH, density, veins, search)) {
-                this.rustgpu$fallbackFill(search, chunk, structureManager, blender, randomState,
+            if (!this.rustgpu$pass1(noiseChunk, acc, chunk, minCellY, cellCountY, cellW, cellH, density, veins)) {
+                this.rustgpu$fallbackFill(chunk, structureManager, blender, randomState,
                         minCellY, cellCountY, cellW, cellH, s, total, cir);
                 return;
             }
         }
 
-        // ---- pass 2: every aquifer decision, in vanilla order --------------------------------------
+        // ---- pass 2: what every block is ----------------------------------------------------------
         BlockState defaultBlock = this.settings.value().defaultBlock();
         Object[] states = s.states;
         boolean[] flags = s.flags;
-        boolean gpu = TwoPassFill.await(search);
         long ta = System.nanoTime();
-        int candidates = 0;
         if (fast != null) {
+            // Air is left as null in states[]: most of a chunk is sky, and neither the comparison
+            // nor the writes need it spelled out.
+            java.util.Arrays.fill(states, 0, total, null);
+            if (job != null) job.addBeard(density, layout);
+            long tb = System.nanoTime();
+            int open = 0, ores = 0;
+            int[] solids = s.solids;
             for (int i = 0; i < total; i++) {
                 int x = minX + rx[i], y = minY + ry[i], z = minZ + rz[i];
-                double d = density[i];
-                if (job != null) {
-                    // final_density + beardifier (vanilla: add(finalDensity, beardifier))
-                    d = d + job.beard(x, y, z);
-                    density[i] = d;
-                }
-                if (!fast.early(x, y, z, d)) {
-                    candidates++;
-                    if (gpu) {
-                        fast.decideSearched(x, y, z, d, packed[2 * i], packed[2 * i + 1]);
-                    } else {
-                        fast.decideAfterEarly(x, y, z, d);
-                    }
-                }
-                BlockState state = fast.result;
+                BlockState state = fast.resolve(x, y, z, density[i]);
                 if (state == null) {
-                    state = job != null ? job.vein(x, y, z) : (BlockState) veins[i];
-                    if (state == null) state = defaultBlock;
+                    state = defaultBlock;
+                    if (job != null) {
+                        if (job.veinPossible(x, y, z)) solids[ores++] = i;
+                    } else if (veins[i] != null) {
+                        state = (BlockState) veins[i];
+                    }
+                } else {
+                    open++;
+                    if (state == AIR) continue;
                 }
-                states[i] = this.debugPreliminarySurfaceLevel(noiseChunk, x, y, z, state);
-                flags[i] = fast.flag;
-                veins[i] = null;
+                states[i] = state;
+                flags[i] = fast.flows;
             }
-            FastAquifer.record(ta - t1, System.nanoTime() - ta, candidates);
+            long tc = System.nanoTime();
+            for (int k = 0; k < ores; k++) {
+                int i = solids[k];
+                BlockState ore = job.vein(minX + rx[i], minY + ry[i], minZ + rz[i]);
+                if (ore != null) states[i] = ore;
+            }
+            if (job == null) java.util.Arrays.fill(veins, 0, total, null);
+            fast.record(ta - t1, tb - ta, tc - tb, System.nanoTime() - tc, open, ores);
         } else {
             for (int i = 0; i < total; i++) {
                 int x = minX + rx[i], y = minY + ry[i], z = minZ + rz[i];
@@ -211,7 +204,7 @@ public abstract class TwoPassFillMixin {
             // and vein (statistics; the block check below decides).
             double[] wDensity = new double[total];
             Object[] wVeins = new Object[total];
-            if (this.rustgpu$pass1(noiseChunk, acc, chunk, minCellY, cellCountY, cellW, cellH, wDensity, wVeins, null)) {
+            if (this.rustgpu$pass1(noiseChunk, acc, chunk, minCellY, cellCountY, cellW, cellH, wDensity, wVeins)) {
                 job.check(density, wDensity, wVeins, layout);
             }
         }
@@ -224,6 +217,10 @@ public abstract class TwoPassFillMixin {
             rustgpu$vanillaStates(fresh, chunk, minCellY, cellCountY, cellW, cellH, vStates, vFlags);
             int bad = 0, first = -1;
             for (int i = 0; i < total; i++) {
+                if (states[i] == null) {
+                    states[i] = AIR;
+                    flags[i] = false;
+                }
                 boolean fluidMarkOurs = flags[i] && !((BlockState) states[i]).getFluidState().isEmpty();
                 boolean fluidMarkVan = vFlags[i] && !((BlockState) vStates[i]).getFluidState().isEmpty();
                 if (states[i] != vStates[i] || fluidMarkOurs != fluidMarkVan) {
@@ -251,7 +248,6 @@ public abstract class TwoPassFillMixin {
         }
 
         rustgpu$write(chunk, minCellY, cellCountY, cellW, cellH, states, flags, total);
-        java.util.Arrays.fill(s.states, 0, total, null);
         long t3 = System.nanoTime();
         TwoPassFill.recordTimes(t1 - t0, (t2 - t1) + (t3 - t2));
         WorldgenProfiler.end(WorldgenProfiler.NOISE); // doFill's RETURN hook is skipped by the cancel
@@ -283,17 +279,12 @@ public abstract class TwoPassFillMixin {
     @Unique
     private boolean rustgpu$pass1(NoiseChunk noiseChunk, NoiseChunkAccessor acc, ChunkAccess chunk,
                                   int minCellY, int cellCountY, int cellW, int cellH,
-                                  double[] density, Object[] veins, CompletableFuture<Boolean> search) {
+                                  double[] density, Object[] veins) {
         Aquifer realAquifer = noiseChunk.aquifer();
         RecordingAquifer recorder = new RecordingAquifer(density);
         acc.rustgpu$setAquifer(recorder);
         try {
             return rustgpu$walk(noiseChunk, acc, recorder, chunk, minCellY, cellCountY, cellW, cellH, veins);
-        } catch (Throwable t) {
-            // The GPU search writes into this thread's scratch arrays: never leave it running into
-            // the next chunk's data.
-            TwoPassFill.await(search);
-            throw t;
         } finally {
             acc.rustgpu$setAquifer(realAquifer);
         }
@@ -305,11 +296,10 @@ public abstract class TwoPassFillMixin {
      * filled from a fresh NoiseChunk instead and the two-pass fill is turned off.
      */
     @Unique
-    private void rustgpu$fallbackFill(CompletableFuture<Boolean> search, ChunkAccess chunk, StructureManager structureManager,
+    private void rustgpu$fallbackFill(ChunkAccess chunk, StructureManager structureManager,
                                       Blender blender, RandomState randomState, int minCellY, int cellCountY,
                                       int cellW, int cellH, TwoPassFill.Scratch s, int total,
                                       CallbackInfoReturnable<ChunkAccess> cir) {
-        TwoPassFill.await(search); // it writes into this thread's scratch arrays
         TwoPassFill.unsupported();
         NoiseChunk fresh = this.rustgpu$freshNoiseChunk(chunk, structureManager, blender, randomState);
         rustgpu$vanillaStates(fresh, chunk, minCellY, cellCountY, cellW, cellH, s.states, s.flags);
@@ -438,7 +428,7 @@ public abstract class TwoPassFillMixin {
                                 BlockState state = (BlockState) states[idx];
                                 boolean flag = flags[idx];
                                 idx++;
-                                if (state == AIR) continue;
+                                if (state == null || state == AIR) continue;
                                 int lz = z & 15;
                                 section.setBlockState(lx, ly, lz, state, false);
                                 oceanFloor.update(lx, y, lz, state);
