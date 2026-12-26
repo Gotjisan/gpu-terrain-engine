@@ -677,6 +677,24 @@ public class NativeGpuBridge {
             int opOffset, int opCount, int splineNodeBase, int splineTableBase, int levelJobs,
             ByteBuffer outputBuffer);
 
+    /** Nearest biomes (BiomePlan, biome.wgsl): one int per quart comes back. */
+    static boolean dispatchBiomeBatch(ByteBuffer words, int wordCount, int quarts, int entries, int height,
+                                      int columnsAt, int depthsAt, ByteBuffer out) {
+        if (!gpuReady) return false;
+        long start = System.nanoTime();
+        boolean ok;
+        try {
+            ok = computeBiomeBatch(words, wordCount, quarts, entries, height, columnsAt, depthsAt, out);
+        } catch (UnsatisfiedLinkError e) {
+            BiomeFill.gpuOff("needs the rebuilt native library: cargo build --release");
+            return false;
+        }
+        return finish(ok, start, quarts);
+    }
+
+    private static native boolean computeBiomeBatch(ByteBuffer words, int wordCount, int quarts, int entries, int height,
+                                                    int columnsAt, int depthsAt, ByteBuffer out);
+
     public static boolean dispatchNoiseBatch(ByteBuffer inputBuffer, ByteBuffer outputBuffer, int elementCount) {
         long start = System.nanoTime();
         return finish(computeImprovedNoiseBatch(inputBuffer, outputBuffer, elementCount), start, elementCount);

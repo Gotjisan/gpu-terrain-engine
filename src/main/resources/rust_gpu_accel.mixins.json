@@ -42,8 +42,13 @@
 		"SurfaceTestAccessor",
 		"SurfaceBlockAccessor",
 		"SurfaceNotAccessor",
+		"SurfaceBiomeAccessor",
 		"SurfaceGradientAccessor",
-		"SurfaceYAccessor"
+		"SurfaceYAccessor",
+		"MultiNoiseSourceInvoker",
+		"BiomeStepMixin",
+		"ChunkBiomesMixin",
+		"StructureStartsMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

@@ -173,6 +173,9 @@ public final class SurfaceFill {
         BlockState lastState = null;
         boolean lastPlain = false;
         int asked = 0, known = 0;
+        BlockPos.MutableBlockPos biomePos = new BlockPos.MutableBlockPos();
+        Holder<Biome> deepBiome = null;
+        Object[] deepInBiome = null;
         long ruleNanos = 0L;
 
         for (int cx = 0; cx < 16; cx++) {
@@ -211,6 +214,14 @@ public final class SurfaceFill {
                     above++;
                     BlockState result;
                     Object fixed = y < zone ? plan.deep[i] : SurfacePlan.ASK;
+                    if (fixed == SurfacePlan.PER_BIOME) {
+                        Holder<Biome> here = biomes.get(biomePos.set(x, y, z));
+                        if (here != deepBiome) {
+                            deepBiome = here;
+                            deepInBiome = plan.inBiome(here);
+                        }
+                        fixed = deepInBiome[i];
+                    }
                     if (fixed == SurfacePlan.KEEP) {
                         known++;
                         continue;

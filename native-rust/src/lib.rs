@@ -100,6 +100,8 @@ struct GpuContext {
     router_pipeline: Option<wgpu::ComputePipeline>,
     /// Level-parallel noise pre-pass for router programs (same module).
     router_levels_pipeline: Option<wgpu::ComputePipeline>,
+    /// Nearest biome entry per 4x4x4 group (biome.wgsl).
+    biome_pipeline: wgpu::ComputePipeline,
     perm_buffer: wgpu::Buffer,
     perm_lock: Mutex<()>,
     spline_node_atlas: wgpu::Buffer,
@@ -438,6 +440,19 @@ fn create_context() -> Option<GpuContext> {
                 (None, None)
             };
 
+        let biome_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Biome Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("biome.wgsl").into()),
+        });
+        let biome_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Biome Pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &biome_module,
+            entry_point: Some("main_biomes"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         let slots = std::array::from_fn(|i| {
             let input_buffer = make_buffer(
                 &device,
@@ -581,6 +596,7 @@ fn create_context() -> Option<GpuContext> {
             graph_pipeline,
             router_pipeline,
             router_levels_pipeline,
+            biome_pipeline,
             perm_buffer,
             perm_lock: Mutex::new(()),
             spline_node_atlas,
@@ -793,7 +809,23 @@ fn run_batch(
     if out.len() < out_len || point_count == 0 || point_count > MAX_BATCH_ELEMENTS {
         return false;
     }
+    // f64 router programs (out_stride 8) use @workgroup_size(16), see router64.wgsl.
+    let wg = if out_stride == 8 { ROUTER64_WORKGROUP_SIZE } else { WORKGROUP_SIZE };
+    let groups = (point_count as u32).div_ceil(wg);
+    run_groups(gpu, pipeline, uniforms, groups, out_len, pre, out, fill)
+}
 
+/// One dispatch of `groups` workgroups; the first `out_len` bytes of the output buffer come back.
+fn run_groups(
+    gpu: &'static GpuContext,
+    pipeline: &'static wgpu::ComputePipeline,
+    uniforms: &FusedUniforms,
+    groups: u32,
+    out_len: usize,
+    pre: PrePass,
+    out: &mut [u8],
+    fill: impl FnOnce(&BufferSlot),
+) -> bool {
     let (slot_idx, _guard) = acquire_slot(gpu);
     let slot = &gpu.slots[slot_idx];
 
@@ -801,9 +833,6 @@ fn run_batch(
     gpu.queue
         .write_buffer(&slot.fused_uniform_buffer, 0, bytemuck::bytes_of(uniforms));
 
-    // f64 router programs (out_stride 8) use @workgroup_size(16), see router64.wgsl.
-    let wg = if out_stride == 8 { ROUTER64_WORKGROUP_SIZE } else { WORKGROUP_SIZE };
-    let groups = (point_count as u32).div_ceil(wg);
     let Some(sub) = submitter(gpu) else {
         return run_direct(gpu, pipeline, slot, groups, pre, out, out_len);
     };
@@ -1685,4 +1714,225 @@ pub extern "system" fn Java_com_gotjisan_rustgpuaccel_nativebridge_NativeGpuBrid
         })();
         jbool(ok == Some(true))
     })
+}
+
+/// Nearest biomes (biome.wgsl): `words` holds the entries, then the columns, then the depths;
+/// one u32 per quart comes back. None = the sizes do not fit.
+fn biome_batch(
+    gpu: &'static GpuContext,
+    words: &[u8],
+    quarts: usize,
+    entries: usize,
+    ny: usize,
+    columns_at: usize,
+    depths_at: usize,
+    out: &mut [u8],
+) -> Option<bool> {
+    if quarts == 0
+        || ny == 0
+        || quarts % ny != 0
+        || quarts * 4 > MAX_BATCH_ELEMENTS * 8
+        || out.len() < quarts * 4
+        || words.len() > MAX_BATCH_ELEMENTS * MAX_SPLINE_COORDS * 4
+        || entries == 0
+        || entries.checked_mul(8)? > columns_at
+        || columns_at.checked_add(quarts / ny * 5)? > depths_at
+        || depths_at.checked_add(quarts)?.checked_mul(4)? > words.len()
+    {
+        return None;
+    }
+    let mut uniforms = FusedUniforms::new(quarts);
+    uniforms.octave_count = entries as u32;
+    uniforms.extra_count = ny as u32;
+    uniforms.node_offset = columns_at as u32;
+    uniforms.table_offset = depths_at as u32;
+    let groups = ((quarts / ny * ny.div_ceil(8)) as u32).div_ceil(WORKGROUP_SIZE);
+    Some(run_groups(gpu, &gpu.biome_pipeline, &uniforms, groups, quarts * 4, None, out, |slot| {
+        gpu.queue.write_buffer(&slot.spline_coord_buffer, 0, words);
+    }))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_gotjisan_rustgpuaccel_nativebridge_NativeGpuBridge_computeBiomeBatch<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    words_buf: JByteBuffer<'local>,
+    word_count: jint,
+    quarts: jint,
+    entries: jint,
+    ny: jint,
+    columns_at: jint,
+    depths_at: jint,
+    output_buf: JByteBuffer<'local>,
+) -> jboolean {
+    guarded(JNI_FALSE, || {
+        let ok = (|| -> Option<bool> {
+            let gpu = healthy_gpu()?;
+            let quarts = to_usize(quarts)?;
+            let words = direct_bytes(&env, &words_buf, to_usize(word_count)?.checked_mul(4)?)?;
+            let out = direct_bytes_mut(&env, &output_buf, quarts.checked_mul(4)?)?;
+            biome_batch(
+                gpu,
+                words,
+                quarts,
+                to_usize(entries)?,
+                to_usize(ny)?,
+                to_usize(columns_at)?,
+                to_usize(depths_at)?,
+                out,
+            )
+        })();
+        jbool(ok == Some(true))
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests (need a Vulkan driver; a software one is enough, the biome shader is integer-only)
+// ---------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn range(&mut self, lo: i32, hi: i32) -> i32 {
+            lo + (self.next() % (hi - lo + 1) as u64) as i32
+        }
+    }
+
+    struct Entry {
+        lo: [i32; 6],
+        hi: [i32; 6],
+        off: i32,
+        id: u32,
+    }
+
+    fn pack(entries: &[Entry], columns: &[[i32; 5]], depths: &[i32]) -> Vec<u32> {
+        let mut w = Vec::new();
+        for e in entries {
+            for d in 0..6 {
+                w.push((e.lo[d] as u32 & 0xffff) | ((e.hi[d] as u32) << 16));
+            }
+            w.push((e.off as i64 * e.off as i64) as u32);
+            w.push(e.id);
+        }
+        w.extend(columns.iter().flatten().map(|v| *v as u32));
+        w.extend(depths.iter().map(|v| *v as u32));
+        w
+    }
+
+    /// The definition: smallest sum of squared distances; two values at that distance, or a
+    /// distance that needs more than 32 bits, are left to the game.
+    fn reference(entries: &[Entry], target: [i32; 6]) -> u32 {
+        let dist = |e: &Entry| -> u64 {
+            let mut s = (e.off as i64 * e.off as i64) as u64;
+            for d in 0..6 {
+                let v = target[d];
+                let x = (v - e.hi[d]).max(e.lo[d] - v).max(0) as u64;
+                s += x * x;
+            }
+            s
+        };
+        let best = entries.iter().map(dist).min().unwrap();
+        let mut ids: Vec<u32> = entries.iter().filter(|e| dist(e) == best).map(|e| e.id).collect();
+        ids.dedup();
+        if best >= u32::MAX as u64 || ids.iter().any(|i| *i != ids[0]) {
+            u32::MAX
+        } else {
+            ids[0]
+        }
+    }
+
+    /// Runs the shader on random data and compares every quart; returns (undecided, decided).
+    fn check(seed: u64, n: usize, cols: usize, ny: usize, span: i32, step: i32) -> (usize, usize) {
+        let mut r = Rng(seed);
+        let entries: Vec<Entry> = (0..n)
+            .map(|_| {
+                let mut lo = [0; 6];
+                let mut hi = [0; 6];
+                for d in 0..6 {
+                    let a = r.range(-span, span) / step * step;
+                    let b = r.range(-span, span) / step * step;
+                    lo[d] = a.min(b);
+                    // every other dimension narrow, like the depth of a surface biome
+                    hi[d] = if r.next() % 2 == 0 { lo[d] } else { a.max(b) };
+                }
+                Entry { lo, hi, off: r.range(0, 3) * step, id: (r.next() % 50) as u32 }
+            })
+            .collect();
+        let columns: Vec<[i32; 5]> =
+            (0..cols).map(|_| std::array::from_fn(|_| r.range(-span, span) / step * step)).collect();
+        let depths: Vec<i32> = (0..cols * ny).map(|_| r.range(-span, span) / step * step).collect();
+        let words = pack(&entries, &columns, &depths);
+        let mut out = vec![0u8; cols * ny * 4];
+        let ok = biome_batch(
+            get_gpu().expect("needs a Vulkan driver"),
+            bytemuck::cast_slice(&words),
+            cols * ny,
+            n,
+            ny,
+            n * 8,
+            n * 8 + cols * 5,
+            &mut out,
+        );
+        assert_eq!(ok, Some(true), "{}", lock(&LAST_ERROR));
+        let got: &[u32] = bytemuck::cast_slice(&out);
+        let mut undecided = 0;
+        for c in 0..cols {
+            for y in 0..ny {
+                let t = columns[c];
+                let want = reference(&entries, [t[0], t[1], t[2], t[3], t[4], depths[c * ny + y]]);
+                assert_eq!(got[c * ny + y], want, "seed {seed} column {c} y {y}");
+                undecided += (want == u32::MAX) as usize;
+            }
+        }
+        (undecided, cols * ny - undecided)
+    }
+
+    #[test]
+    fn biome_shader_finds_the_nearest_biome() {
+        // The size of a real group: 256 columns of 96 quarts, 7,600 entries.
+        let (_, decided) = check(1, 7600, 256, 96, 20000, 1);
+        assert!(decided > 24000);
+    }
+
+    #[test]
+    fn biome_shader_leaves_ties_to_the_game() {
+        // Coarse values: many different biomes at exactly the same distance.
+        let (undecided, decided) = check(2, 300, 64, 96, 20, 10);
+        assert!(undecided > 100 && decided > 100, "{undecided} {decided}");
+    }
+
+    #[test]
+    fn biome_shader_leaves_distances_over_32_bits_to_the_game() {
+        let (undecided, decided) = check(3, 2, 64, 96, 32767, 1);
+        assert!(undecided > 100 && decided > 100, "{undecided} {decided}");
+    }
+
+    #[test]
+    fn biome_shader_handles_heights_that_are_not_a_multiple_of_eight() {
+        check(4, 500, 16, 129, 20000, 1);
+        check(5, 500, 16, 4, 20000, 1);
+    }
+
+    #[test]
+    fn biome_batch_refuses_sizes_that_do_not_fit() {
+        let gpu = get_gpu().expect("needs a Vulkan driver");
+        let words = vec![0u8; 64];
+        let mut out = vec![0u8; 64];
+        assert_eq!(biome_batch(gpu, &words, 40000, 1, 8, 8, 13, &mut out), None);
+        assert_eq!(biome_batch(gpu, &words, 8, 1, 8, 8, 13, &mut out), None); // depths past the end
+        assert_eq!(biome_batch(gpu, &words, 9, 1, 8, 8, 13, &mut out), None); // half a column
+    }
 }

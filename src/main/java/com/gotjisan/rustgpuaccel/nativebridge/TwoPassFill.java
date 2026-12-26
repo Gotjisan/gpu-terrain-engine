@@ -145,6 +145,7 @@ public final class TwoPassFill {
             if (BlockFill.ENABLED) LOGGER.info("[RustGPU]   " + BlockFill.describe());
             if (Prefetch.ENABLED) LOGGER.info("[RustGPU]   " + Prefetch.describe());
             LOGGER.info("[RustGPU]   " + SurfaceFill.describe());
+            LOGGER.info("[RustGPU]   " + BiomeFill.describe());
         }
     }
 

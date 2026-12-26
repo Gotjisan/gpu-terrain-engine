@@ -25,7 +25,9 @@ The **surface** step (stone to grass, sand, deepslate, bedrock…) is faster too
 - Deep blocks whose rules always give the same block at that height are filled in directly.
 - The biome of a block is looked up once per 4×4×4 group instead of for every block; biome borders still use the game's exact calculation.
 
-Everything on the GPU is computed in **double precision** in the same order as vanilla / C2ME.
+The **biomes** step can use the GPU as well, but this is **off by default** (`-Drustgpuaccel.biomes=true`): it makes that step about 80 % cheaper, but it competes with the noise step for the GPU, and in testing the whole run was not faster (RX 6600: 54–56 s instead of 52–53 s).
+
+Densities on the GPU are computed in **double precision** in the same order as vanilla / C2ME; the biome search uses whole numbers only, so it is exact.
 
 ## Measured results
 
@@ -33,12 +35,17 @@ Chunky pre-generation, radius 1000 (16 129 chunks), same seed, new world each ru
 
 | Machine | C2ME only | C2ME + GPU Terrain Engine |
 |---|---|---|
-| Desktop: RTX 5070, 16 worldgen threads | 34–38 s | **24 s** (about −29 to −37 %) |
-| Server: i5-13500 + RX 6600, ~340-mod Cobblemon pack, 14 worldgen threads | 64 s | 61 s with `gpuSmallCorners=true` (about −5 %; measured with an earlier build, before the aquifer and surface work) |
+| Desktop: RTX 5070, 16-thread CPU, Chunky at 200 chunks at once (see tip) | 32 s (504 chunks/s) | **19 s** (849 chunks/s, about 1.7× as fast) |
+| Same desktop, Chunky's default settings | 34–38 s | **24 s** |
+| Same desktop, 371-mod Cobblemon server pack, 8 worldgen threads, Chunky at 200 | about 65 s | **40 s** (403 chunks/s, about −38 %; one run each) |
+| Server: i5-13500 + RX 6600, 341-mod Cobblemon pack, 10 worldgen threads, Chunky at 200 | 69 s (one run) | **52–53 s** (two runs, about −24 %) |
 
-The mod speeds up the noise and surface steps (features, structures, carvers and biomes are not touched), so the gain is smaller in big modpacks that spend most of their time on features and structures. How much you gain depends on your GPU – mainly its 64-bit float speed and whether it is also busy rendering the game – and on your CPU.
+The mod speeds up the noise and surface steps (features, structures, carvers and, by default, biomes are not touched), so the gain is smaller in big modpacks that spend most of their time on features and structures. How much you gain depends on your GPU – mainly its 64-bit float speed and whether it is also busy rendering the game – and on your CPU.
 
-**Tip:** C2ME's `globalExecutorParallelism` setting matters more than anything else. On the test server, raising it from 8 to 14 took the same pre-generation from 86 s to 61 s.
+**Tips for pre-generation:**
+
+- Start the server with `-Dchunky.maxWorkingCount=200`. By default Chunky asks for too few chunks at once to keep a fast setup busy: with this mod the desktop went from 24 s to 19 s (one run each; the 24 s run also had this mod's profiling switched on, so part of the gap may come from that). It needs more memory, and players will notice more lag while Chunky runs.
+- C2ME's `globalExecutorParallelism` setting matters a lot too. On the test server, raising it from 8 to 14 took the same pre-generation from 86 s to 61 s.
 
 ## Terrain stays identical
 
@@ -48,6 +55,7 @@ The mod speeds up the noise and surface steps (features, structures, carvers and
 - **Built-in self-checks:**
   - One chunk in 64 is regenerated the normal way and compared block by block.
   - For the first chunks of every session, every block's density and ore vein are compared with the normal generator.
+  - The GPU biomes step, if you turn it on, is checked too: the first 32 chunks and then 1 in 64 are also done by the game's own code. Where two biomes are exactly equally near, the game's own choice depends on what it searched before, so those are left to it.
   - The surface step is checked the same way: the first 32 chunks and then 1 in 64 are redone by the game's own code and compared (blocks, heightmaps, fluid updates).
   - On any block difference, the part that caused it turns itself off and the normal generator is used. The chunk is never written wrong.
 - **Tested** with C2ME and every single chunk verified (16 129 chunks): 0 block differences. The aquifer rules were also checked separately on 47 million randomly generated blocks, for both the vanilla and the C2ME variant.
@@ -99,7 +107,9 @@ Add these to your server's start command, before `-jar`. The defaults are fine f
 | `-Drustgpuaccel.prefetchMax=N` | How many chunks may have early GPU work waiting at once. Each one holds about 1.6 MB. Default: 64. Higher values were slower in testing |
 | `-Drustgpuaccel.twoPass=false` | Keep only corner acceleration; turn off the faster noise fill (GPU densities and the new aquifer code) |
 | `-Drustgpuaccel.surface=false` | Use the game's own surface step |
-| `-Drustgpuaccel.twoPassVerifyEvery=N` | Self-check one chunk in N, for the noise and the surface step (default 64; 1 = every chunk, slow) |
+| `-Drustgpuaccel.biomes=true` | Search biomes on the GPU (experimental, default off). For dimensions built like the overworld only; not with TerraBlender |
+| `-Drustgpuaccel.biomesGpu=false` | With `biomes=true`: stay on the CPU and only skip the repeated climate work |
+| `-Drustgpuaccel.twoPassVerifyEvery=N` | Self-check one chunk in N, for the biomes, noise and surface steps (default 64; 1 = every chunk, slow) |
 | `-Drustgpuaccel.profileWorldgen=true` | Log per-step timings every 30 s (for testing) |
 | `-Drustgpuaccel.aquiferTimeoutMs=N` | Longest wait for the GPU per chunk before using the CPU (default 10000) |
 
