@@ -35,7 +35,15 @@
 		"NoiseChunkAccessor",
 		"TwoPassFillMixin",
 		"NoiseBasedAquiferAccessor",
-		"FluidStatusAccessor"
+		"FluidStatusAccessor",
+		"SurfaceSystemMixin",
+		"SurfaceContextInvoker",
+		"SurfaceSequenceAccessor",
+		"SurfaceTestAccessor",
+		"SurfaceBlockAccessor",
+		"SurfaceNotAccessor",
+		"SurfaceGradientAccessor",
+		"SurfaceYAccessor"
 	],
 	"injectors": {
 		"defaultRequire": 1

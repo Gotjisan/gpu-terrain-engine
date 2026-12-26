@@ -20,6 +20,11 @@ The rest of the noise step stays on the CPU, but does far less work:
 - **Aquifers** – whole groups of blocks (up to 16×12×16) are recognised as plain air or still water from the fluid levels around them. In testing, only about 2 500 of the 68 000 non-solid blocks in a chunk still needed the full aquifer calculation.
 - **Ore veins and structure terrain (beardifier)** – vanilla's own code, asked only for blocks where it can change something.
 
+The **surface** step (stone to grass, sand, deepslate, bedrock…) is faster too, on the CPU and with or without a GPU. It uses the game's own surface rules, including those of datapacks, but asks them only where the answer is not already known:
+
+- Deep blocks whose rules always give the same block at that height are filled in directly.
+- The biome of a block is looked up once per 4×4×4 group instead of for every block; biome borders still use the game's exact calculation.
+
 Everything on the GPU is computed in **double precision** in the same order as vanilla / C2ME.
 
 ## Measured results
@@ -28,10 +33,10 @@ Chunky pre-generation, radius 1000 (16 129 chunks), same seed, new world each ru
 
 | Machine | C2ME only | C2ME + GPU Terrain Engine |
 |---|---|---|
-| Desktop: RTX 5070, 16 worldgen threads | 34–38 s | **26 s** (about −24 to −32 %) |
-| Server: i5-13500 + RX 6600, ~340-mod Cobblemon pack, 14 worldgen threads | 64 s | 61 s with `gpuSmallCorners=true` (about −5 %; measured with an earlier build, before the aquifer rewrite) |
+| Desktop: RTX 5070, 16 worldgen threads | 34–38 s | **24 s** (about −29 to −37 %) |
+| Server: i5-13500 + RX 6600, ~340-mod Cobblemon pack, 14 worldgen threads | 64 s | 61 s with `gpuSmallCorners=true` (about −5 %; measured with an earlier build, before the aquifer and surface work) |
 
-The mod speeds up the noise step only, which is less than half of the total chunk generation time in a big modpack (surface, features, structures and biomes are not touched). How much you gain depends on your GPU – mainly its 64-bit float speed and whether it is also busy rendering the game – and on your CPU.
+The mod speeds up the noise and surface steps (features, structures, carvers and biomes are not touched), so the gain is smaller in big modpacks that spend most of their time on features and structures. How much you gain depends on your GPU – mainly its 64-bit float speed and whether it is also busy rendering the game – and on your CPU.
 
 **Tip:** C2ME's `globalExecutorParallelism` setting matters more than anything else. On the test server, raising it from 8 to 14 took the same pre-generation from 86 s to 61 s.
 
@@ -43,7 +48,8 @@ The mod speeds up the noise step only, which is less than half of the total chun
 - **Built-in self-checks:**
   - One chunk in 64 is regenerated the normal way and compared block by block.
   - For the first chunks of every session, every block's density and ore vein are compared with the normal generator.
-  - On any block difference, the GPU path turns itself off and the normal generator is used. The chunk is never written wrong.
+  - The surface step is checked the same way: the first 32 chunks and then 1 in 64 are redone by the game's own code and compared (blocks, heightmaps, fluid updates).
+  - On any block difference, the part that caused it turns itself off and the normal generator is used. The chunk is never written wrong.
 - **Tested** with C2ME and every single chunk verified (16 129 chunks): 0 block differences. The aquifer rules were also checked separately on 47 million randomly generated blocks, for both the vanilla and the C2ME variant.
 
 ## Requirements
@@ -92,7 +98,8 @@ Add these to your server's start command, before `-jar`. The defaults are fine f
 | `-Drustgpuaccel.prefetch=false` | Do not start GPU work early in the biomes step. Saves a little memory and gives up some speed |
 | `-Drustgpuaccel.prefetchMax=N` | How many chunks may have early GPU work waiting at once. Each one holds about 1.6 MB. Default: 64. Higher values were slower in testing |
 | `-Drustgpuaccel.twoPass=false` | Keep only corner acceleration; turn off the faster noise fill (GPU densities and the new aquifer code) |
-| `-Drustgpuaccel.twoPassVerifyEvery=N` | Self-check one chunk in N (default 64; 1 = every chunk, slow) |
+| `-Drustgpuaccel.surface=false` | Use the game's own surface step |
+| `-Drustgpuaccel.twoPassVerifyEvery=N` | Self-check one chunk in N, for the noise and the surface step (default 64; 1 = every chunk, slow) |
 | `-Drustgpuaccel.profileWorldgen=true` | Log per-step timings every 30 s (for testing) |
 | `-Drustgpuaccel.aquiferTimeoutMs=N` | Longest wait for the GPU per chunk before using the CPU (default 10000) |
 

@@ -144,6 +144,7 @@ public final class TwoPassFill {
             if (FastAquifer.ENABLED) LOGGER.info("[RustGPU]   " + FastAquifer.describe());
             if (BlockFill.ENABLED) LOGGER.info("[RustGPU]   " + BlockFill.describe());
             if (Prefetch.ENABLED) LOGGER.info("[RustGPU]   " + Prefetch.describe());
+            LOGGER.info("[RustGPU]   " + SurfaceFill.describe());
         }
     }
 
